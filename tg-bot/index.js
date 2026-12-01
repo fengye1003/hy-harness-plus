@@ -36,7 +36,7 @@
 import { createHmac, createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect as tlsConnect } from "node:tls";
@@ -177,13 +177,60 @@ function splitMessage(text, max = MAX_MSG_LEN) {
   return parts;
 }
 
-function makeUserMessage(text, source) {
+function makeUserMessage(text, source, extraBlocks) {
+  const content = [{ type: "text", text: String(text) }];
+  if (Array.isArray(extraBlocks)) content.push(...extraBlocks);
   return deepFreeze(structuredClone({
     id: randomUUID(),
     role: "user",
-    content: [{ type: "text", text: String(text) }],
+    content,
     source: { kind: "user", via: "telegram", ...(source || {}) },
   }));
+}
+
+// ── media helpers (images both ways) ──────────────────────────────────────
+/** Raster formats the durable attachment store accepts (see dsh-attachment). */
+const IMAGE_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+/** Identify an image by file signature. Names never decide the media type. */
+function sniffImageMediaType(data) {
+  if (!data || data.length < 12) return undefined;
+  if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return "image/png";
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+  if (data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  if (data.toString("ascii", 0, 3) === "GIF") return "image/gif";
+  return undefined;
+}
+
+/** Keep the filename readable (UTF-8, 中文保留) while stripping path/control characters. */
+function sanitizeName(name, fallback = "file") {
+  const base = basename(String(name ?? ""))
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\\/:*?"<>|]+/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s]+/, "")
+    .trim();
+  return (base || fallback).slice(0, 96);
+}
+
+/** Build one multipart/form-data body (Telegram uploads require this). */
+function buildMultipart(fields, file) {
+  const boundary = `----dshTgBot${randomBytes(12).toString("hex")}`;
+  const parts = [];
+  for (const [key, value] of Object.entries(fields ?? {})) {
+    if (value == null || value === "") continue;
+    parts.push(Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`, "utf8"));
+  }
+  if (file) {
+    parts.push(Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${file.name}"\r\n`
+      + `Content-Type: ${file.mime}\r\n\r\n`, "utf8"));
+    parts.push(Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data));
+    parts.push(Buffer.from("\r\n", "utf8"));
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`, "utf8"));
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
 // ── small JSON store (atomic-ish write) ───────────────────────────────────
@@ -340,6 +387,60 @@ function requestJson(urlStr, options = {}) {
   });
 }
 
+/**
+ * Raw HTTPS request through the same optional CONNECT proxy, returning status,
+ * headers and BYTES instead of parsed JSON. Uploads (multipart) and Telegram
+ * file downloads both need the unparsed form; requestJson stays the JSON path.
+ */
+function requestRaw(urlStr, options = {}) {
+  const { method = "GET", headers = {}, body, proxy, timeoutMs = 60000, signal } = options;
+  return new Promise((resolve, reject) => {
+    let u;
+    try {
+      u = new URL(urlStr);
+    } catch (error) {
+      reject(new Error(`invalid URL "${urlStr}": ${error?.message}`));
+      return;
+    }
+    const payload = body == null ? null
+      : (Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8"));
+    const doRequest = (createConnection) => {
+      const req = httpsRequest({
+        host: u.hostname,
+        port: Number(u.port || 443),
+        path: u.pathname + u.search,
+        method,
+        headers: { ...headers, ...(payload ? { "content-length": payload.length } : {}) },
+        ...(createConnection ? { createConnection } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      const deadline = setTimeout(() => req.destroy(new Error(`request deadline exceeded after ${timeoutMs + 5000}ms`)), timeoutMs + 5000);
+      const clearDeadline = () => clearTimeout(deadline);
+      req.setTimeout(timeoutMs, () => req.destroy(new Error(`request timeout after ${timeoutMs}ms`)));
+      req.on("response", (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          clearDeadline();
+          resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+        });
+        res.on("error", (error) => { clearDeadline(); reject(error); });
+      });
+      req.on("error", (error) => { clearDeadline(); reject(error); });
+      if (payload) req.write(payload);
+      req.end();
+    };
+    if (proxy) {
+      createProxyTunnel(proxy, u.hostname, Number(u.port || 443), timeoutMs, signal)
+        .then((socket) => wrapTls(socket, u.hostname, timeoutMs))
+        .then((tlsSocket) => doRequest(() => tlsSocket))
+        .catch(reject);
+    } else {
+      doRequest(null);
+    }
+  });
+}
+
 // ── plugin apply ──────────────────────────────────────────────────────────
 export function apply(ctx, config = {}) {
   const homedirPath = homedir();
@@ -367,11 +468,22 @@ export function apply(ctx, config = {}) {
     // 并注入绑定会话（running=steer / idle=followup），实现「事件唤醒星澄」。
     wakeFile: config.wakeFile ? String(config.wakeFile) : "",
     wakePollSec: Math.max(3, Number(config.wakePollSec ?? 10)),
+    // ── media (images / files, both directions) ──
+    // Above photoMaxBytes (or when the bytes are not a supported raster) an
+    // outbound image goes as a document instead, so nothing is recompressed.
+    photoMaxBytes: Number(config.photoMaxBytes ?? 5 * 1024 * 1024),
+    maxUploadBytes: Number(config.maxUploadBytes ?? 48 * 1024 * 1024),
+    // Bot API getFile refuses anything above 20 MB, so that is the ceiling.
+    maxDownloadBytes: Number(config.maxDownloadBytes ?? 20 * 1024 * 1024),
+    inboxDir: config.inboxDir ? String(config.inboxDir) : "",
   };
+  // Fallback landing zone for inbound media when the attachment service is not
+  // mounted: the agent still gets a real path it can read_image / read.
+  const INBOX_DIR = cfg.inboxDir || join(cfg.stateDir, "inbox");
 
   let token = readToken(cfg);
   // wake.json 默认落在 stateDir（与 token/state 同目录）；也可配置绝对路径
-  // 指向你自己的唤醒信号文件（例如 <你的工作区>/wake/wake.json），便于外部脚本写入。
+  // 指向工作区内文件（如 .AGENT/03-工作区/wake/wake.json），便于脚本写入。
   const WAKE_FILE = cfg.wakeFile || join(cfg.stateDir, "wake.json");
   let disposed = false;
   let pollRunning = false;
@@ -494,6 +606,76 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // ── Telegram outbound media ─────────────────────────────────────────────
+  /**
+   * Media calls move real payloads, and the Clash exit node in front of the
+   * proxy drops TLS handshakes now and then (observed ECONNRESET on the first
+   * attempt of an otherwise healthy upload). One retry turns that into a
+   * non-event instead of a failed hand-over.
+   */
+  async function retryOnce(fn, label) {
+    try {
+      return await fn();
+    } catch (error) {
+      warn(`${label} failed, retrying once: ${error?.message || error}`);
+      await sleep(1500);
+      return fn();
+    }
+  }
+
+  /** Multipart POST to the Bot API through the configured proxy. */
+  async function tgUpload(method, fields, file, timeoutMs) {
+    const { body, contentType } = buildMultipart(fields, file);
+    const res = await requestRaw(`https://${TG_API_HOST}/bot${token}/${method}`, {
+      method: "POST",
+      headers: { "content-type": contentType, accept: "application/json" },
+      body,
+      proxy: cfg.proxy,
+      timeoutMs: timeoutMs ?? 180000,
+      signal: pollAbort.signal,
+    });
+    let parsed = null;
+    try {
+      parsed = JSON.parse(res.body.toString("utf8"));
+    } catch { /* non-JSON body (gateway error page) */ }
+    if (!parsed || parsed.ok !== true) {
+      const desc = parsed?.description ? `: ${parsed.description}` : "";
+      throw new Error(`telegram ${method} failed (${parsed?.error_code ?? res.status})${desc}`);
+    }
+    return parsed.result;
+  }
+
+  /**
+   * Send one local file to Telegram. Preferred form is an inline photo, which
+   * Telegram may recompress; anything above `photoMaxBytes`, or bytes that are
+   * not a supported raster, degrades to a verbatim document so nothing is lost.
+   */
+  async function sendLocalFile(chatId, filePath, options = {}) {
+    if (!token || !chatId) throw new Error("no bot token / chat id");
+    const data = readFileSync(filePath);
+    if (data.length > cfg.maxUploadBytes) {
+      throw new Error(`file is ${data.length} B, above maxUploadBytes (${cfg.maxUploadBytes})`);
+    }
+    const mime = sniffImageMediaType(data);
+    const asDocument = options.asDocument === true || !mime || data.length > cfg.photoMaxBytes;
+    const caption = truncate(String(options.caption ?? ""), 1024);
+    const fields = { chat_id: String(chatId), ...(caption ? { caption } : {}) };
+    const file = {
+      field: asDocument ? "document" : "photo",
+      name: sanitizeName(basename(filePath), asDocument ? "file" : "image.png"),
+      mime: mime ?? "application/octet-stream",
+      data,
+    };
+    const method = asDocument ? "sendDocument" : "sendPhoto";
+    const result = await retryOnce(() => tgUpload(method, fields, file), method);
+    return {
+      kind: asDocument ? "document" : "photo",
+      bytes: data.length,
+      mediaType: mime ?? "application/octet-stream",
+      messageId: result?.message_id ?? null,
+    };
+  }
+
   // ── session / agent helpers ─────────────────────────────────────────────
   function sessionsSvc() {
     return ctx.get("sessions");
@@ -585,27 +767,119 @@ export function apply(ctx, config = {}) {
     if (chatId) sendMessage(chatId, text).catch(() => {});
   }
 
+  // ── Telegram inbound media ──────────────────────────────────────────────
+  /** Describe the media one Telegram message carries, or null when it has none. */
+  function pickInboundMedia(message) {
+    if (Array.isArray(message.photo) && message.photo.length > 0) {
+      // Telegram orders PhotoSize ascending; the last entry is the largest.
+      const best = message.photo[message.photo.length - 1];
+      return { kind: "image", fileId: best.file_id, mime: "image/jpeg", name: "telegram-photo.jpg", bytes: best.file_size };
+    }
+    const doc = message.document;
+    if (doc?.file_id) {
+      const mime = String(doc.mime_type ?? "");
+      const isImage = IMAGE_MEDIA_TYPES.has(mime);
+      return {
+        kind: isImage ? "image" : "file",
+        fileId: doc.file_id,
+        mime,
+        name: doc.file_name || (isImage ? "telegram-image" : "telegram-file"),
+        bytes: doc.file_size,
+      };
+    }
+    return null;
+  }
+
+  /** Resolve one file_id and download its payload through the configured proxy. */
+  async function downloadTelegramFile(fileId, maxBytes) {
+    const info = await retryOnce(() => tgApi("getFile", { file_id: fileId }, 30000), "getFile");
+    const remotePath = String(info?.file_path ?? "");
+    if (!remotePath) throw new Error("getFile returned no file_path");
+    if (typeof info.file_size === "number" && maxBytes && info.file_size > maxBytes) {
+      throw new Error(`file too large (${info.file_size} > ${maxBytes} bytes)`);
+    }
+    const res = await retryOnce(() => requestRaw(`https://${TG_API_HOST}/file/bot${token}/${remotePath}`, {
+      method: "GET",
+      headers: { accept: "*/*" },
+      proxy: cfg.proxy,
+      timeoutMs: 180000,
+      signal: pollAbort.signal,
+    }), "file download");
+    if (res.status !== 200) throw new Error(`file download failed (HTTP ${res.status})`);
+    if (maxBytes && res.body.length > maxBytes) {
+      throw new Error(`file too large (${res.body.length} > ${maxBytes} bytes)`);
+    }
+    return { data: res.body, remotePath };
+  }
+
+  /** Land inbound bytes on disk when no attachment service is mounted. */
+  function spillToInbox(name, data) {
+    mkdirSync(INBOX_DIR, { recursive: true });
+    const target = join(INBOX_DIR, `${Date.now()}-${sanitizeName(name, "file")}`);
+    writeFileSync(target, data);
+    return target;
+  }
+
+  /**
+   * Convert one inbound Telegram media message into durable content blocks.
+   * Images become `{type:'image', attachment}` through `ctx.attachments`, so the
+   * model receives the raster itself and the web UI renders it; other documents
+   * become `{type:'file', attachment}`. Without an attachment service the bytes
+   * still land in the inbox and the agent is handed the path instead.
+   */
+  async function admitInboundMedia(media) {
+    const { data, remotePath } = await downloadTelegramFile(media.fileId, cfg.maxDownloadBytes);
+    const attachments = ctx.get("attachments");
+    const display = sanitizeName(media.name || basename(remotePath));
+    if (media.kind === "image") {
+      const mime = sniffImageMediaType(data) ?? media.mime;
+      if (!IMAGE_MEDIA_TYPES.has(mime)) throw new Error(`unsupported image bytes (${mime || "unknown"})`);
+      if (attachments?.saveImage) {
+        const ref = await attachments.saveImage({ data, mediaType: mime, name: display });
+        return {
+          block: { type: "image", attachment: ref },
+          note: `图片 ${ref.width}×${ref.height} · ${ref.mediaType} · ${ref.bytes} B`,
+        };
+      }
+      const saved = spillToInbox(display, data);
+      return { block: null, note: `图片已存到 ${saved}（附件服务不可用，请用 read_image 查看）` };
+    }
+    if (attachments?.saveFile) {
+      const ref = await attachments.saveFile({ data, name: display });
+      return { block: { type: "file", attachment: ref }, note: `文件 ${ref.name} · ${ref.bytes} B` };
+    }
+    const saved = spillToInbox(display, data);
+    return { block: null, note: `文件已存到 ${saved}` };
+  }
+
   // ── Telegram inbound ────────────────────────────────────────────────────
   async function handleMessage(message) {
     const from = message?.from;
     if (!from || from.is_bot) return;
     const chat = message?.chat;
     if (!chat || chat.type !== "private") return; // v1: private chats only
-    const text = String(message.text ?? "").trim();
-    if (!text) return;
+    const text = String(message.text ?? message.caption ?? "").trim();
+    const media = pickInboundMedia(message);
+    if (!text && !media) return; // nothing usable (sticker / service message / …)
     const uid = String(from.id);
     const entry = whitelist.data.users[uid];
     if (entry) {
       entry.lastSeenAt = now();
       whitelist.save();
     }
-    const cmd = text.startsWith("/") ? text.split(/\s+/)[0] : null;
+    // Commands are only recognised from real message text, never from a caption.
+    const cmdSrc = String(message.text ?? "").trim();
+    const cmd = cmdSrc.startsWith("/") ? cmdSrc.split(/\s+/)[0] : null;
     if (cmd && PLUGIN_COMMANDS.has(cmd)) {
-      await handleCommand(cmd, text, from, chat, entry);
+      await handleCommand(cmd, cmdSrc, from, chat, entry);
       return;
     }
     if (!entry) {
       await sendMessage(chat.id, "🔐 你还没通过验证。请发送 /start 查看验证方式。");
+      return;
+    }
+    if (media) {
+      await forwardMediaToAgent(uid, text, chat.id, media);
       return;
     }
     if (!cmd) await forwardToAgent(uid, text, chat.id);
@@ -661,6 +935,25 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * Deliver one already-built user message to the bound agent: steer while it
+   * is running (soft interrupt, silent), cancel+followup in "cancel" mode, or
+   * plain followup while idle. Silent by design — no "received" ack.
+   */
+  async function deliverToAgent(agent, message, chatId) {
+    if (agent.status === "running") {
+      if (cfg.interruptMode === "cancel") {
+        agent.cancel({ kind: "user" }, { keepInbox: true });
+        agent.followup(message);
+        await sendMessage(chatId, "⏹ 已中断当前操作，开始处理你的新指示。");
+      } else {
+        agent.steer(message);
+      }
+    } else {
+      agent.followup(message);
+    }
+  }
+
   async function forwardToAgent(uid, text, chatId) {
     const agent = resolveBound();
     if (!agent) {
@@ -669,19 +962,36 @@ export function apply(ctx, config = {}) {
     }
     const message = makeUserMessage(text, { telegramUid: uid });
     try {
-      if (agent.status === "running") {
-        if (cfg.interruptMode === "cancel") {
-          agent.cancel({ kind: "user" }, { keepInbox: true });
-          agent.followup(message);
-          await sendMessage(chatId, "⏹ 已中断当前操作，开始处理你的新指示。");
-        } else {
-          // 静默注入（steer 软中断）：不发送「收到」确认，避免刷屏
-          agent.steer(message);
-        }
-      } else {
-        // 静默入队（followup）：不发送「收到」确认
-        agent.followup(message);
-      }
+      await deliverToAgent(agent, message, chatId);
+    } catch (error) {
+      await sendMessage(chatId, `❌ 注入失败：${truncate(error?.message || error, 200)}`);
+    }
+  }
+
+  /**
+   * Download one inbound image/document, commit it to the attachment store, and
+   * inject it as real content blocks beside the caption. A failure here is
+   * reported to Telegram (unlike a plain message, silently dropping media would
+   * leave the owner thinking it arrived).
+   */
+  async function forwardMediaToAgent(uid, caption, chatId, media) {
+    const agent = resolveBound();
+    if (!agent) {
+      await sendMessage(chatId, "⚠️ 当前没有已激活的会话。可 /newsession 新建一个，或用 /sessions 查看、/bind 指定。");
+      return;
+    }
+    let admitted;
+    try {
+      admitted = await admitInboundMedia(media);
+    } catch (error) {
+      await sendMessage(chatId, `❌ 媒体接收失败：${truncate(error?.message || error, 200)}`);
+      return;
+    }
+    const fallback = media.kind === "image" ? "[图片]" : `[文件 ${media.name}]`;
+    const text = caption ? `${caption}\n（${admitted.note}）` : `${fallback}（${admitted.note}）`;
+    const blocks = admitted.block ? [admitted.block] : [];
+    try {
+      await deliverToAgent(agent, makeUserMessage(text, { telegramUid: uid, media: media.kind }, blocks), chatId);
     } catch (error) {
       await sendMessage(chatId, `❌ 注入失败：${truncate(error?.message || error, 200)}`);
     }
@@ -1162,9 +1472,11 @@ export function apply(ctx, config = {}) {
           try {
             ctx.tools.register(defineTool({
               name: "tg_send",
-              description: "Push a message to the owner's Telegram chat through the dsh-tg-bot bridge. Use it to report progress, ask for confirmation, or notify the user — e.g. when a long task finishes or a decision is needed.",
+              description: "Push a message, photo, or document to the owner's Telegram chat through the dsh-tg-bot bridge. Use it to report progress, ask for confirmation, notify the user that a long task finished or a decision is needed, or hand over a finished image/file. Pass `photo` or `document` with an absolute local path to attach media; `text` then becomes its caption.",
               parameters: {
-                text: { type: "string", required: true, description: "Message text to send (plain text; no markdown needed)." },
+                text: { type: "string", description: "Message text (plain text; no markdown needed). Required unless photo/document is given; with media it is used as the caption (capped at 1024 chars — longer text follows as its own message)." },
+                photo: { type: "string", description: "Absolute path of an image file (PNG/JPEG/WebP/GIF) to send inline. Large or unsupported files automatically go as a document instead." },
+                document: { type: "string", description: "Absolute path of a file to send verbatim, with no recompression." },
               },
               output: {
                 schema: { type: "json" },
@@ -1172,13 +1484,44 @@ export function apply(ctx, config = {}) {
               },
               async execute(args) {
                 const text = String(args?.text ?? "").trim();
-                if (!text) throw new Error("tg_send: text is required");
+                const photo = String(args?.photo ?? "").trim();
+                const document = String(args?.document ?? "").trim();
+                if (!text && !photo && !document) {
+                  throw new Error("tg_send: provide text, photo, or document");
+                }
                 if (!token) throw new Error("tg_send: bot token not configured");
                 const chatId = primaryChatId();
                 if (!chatId) throw new Error("tg_send: no whitelisted chat yet — the owner must run /verify on Telegram first");
+                const result = { sent: true, kind: "text", chars: 0 };
+                const filePath = document || photo;
+                if (filePath) {
+                  let media;
+                  try {
+                    media = await sendLocalFile(chatId, filePath, {
+                      asDocument: !!document,
+                      caption: text.length <= 1024 ? text : "",
+                    });
+                  } catch (error) {
+                    throw new Error(`tg_send: ${error?.message || error}`);
+                  }
+                  result.kind = media.kind;
+                  result.bytes = media.bytes;
+                  result.mediaType = media.mediaType;
+                  result.messageId = media.messageId;
+                  result.captioned = text.length > 0 && text.length <= 1024;
+                  // A caption is capped at 1024 chars: send the overflow separately.
+                  if (text && text.length > 1024) {
+                    await sendMessage(chatId, text);
+                    result.chars = text.length;
+                  } else {
+                    result.chars = result.captioned ? text.length : 0;
+                  }
+                  return result;
+                }
                 const sent = await sendMessage(chatId, text);
                 if (!sent) throw new Error("tg_send: Telegram send failed (see plugin status)");
-                return { sent: true, chars: text.length };
+                result.chars = text.length;
+                return result;
               },
             }));
             toolDiag.state = "registered";
@@ -1524,3 +1867,16 @@ setInterval(refresh, 5000);
 </body>
 </html>`;
 }
+
+// ── test seam ────────────────────────────────────────────────────────────
+// Pure/transport helpers exposed for test-media.mjs only (they take every
+// input as an argument and hold no plugin state), so the multipart upload and
+// Telegram download legs can be exercised without booting the harness.
+export const __testing = {
+  buildMultipart,
+  sniffImageMediaType,
+  sanitizeName,
+  requestRaw,
+  createProxyTunnel,
+  wrapTls,
+};
