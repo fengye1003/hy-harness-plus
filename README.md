@@ -8,7 +8,7 @@
 | 插件 | 目录 | 一句话 |
 |---|---|---|
 | 🔐 **dsh-web-auth** | [`web-auth/`](web-auth/) | TOTP 2FA + 30 天 Cookie Token 认证，把本地 Web 面板安全地暴露到局域网/内网 |
-| 🤖 **dsh-tg-bot** | [`tg-bot/`](tg-bot/) | Telegram 桥接：让 Telegram 成为你的第二对话入口（双向对话 + 进度汇报 + TOTP 白名单） |
+| 🤖 **dsh-tg-bot** | [`tg-bot/`](tg-bot/) | Telegram 桥接：第二对话入口（双向对话 + 进度汇报 + TOTP 白名单 + **双向图文/文件**；视频走 [`tg-bot/tools/tgsend-video.mjs`](tg-bot/tools/tgsend-video.mjs)） |
 | ⏰ **wake** | [`wake/`](wake/) | 通用事件唤醒通道：任何脚本写一份 `wake.json` 就能唤醒 agent 执行并汇报 |
 | 🧩 **dsh-no-token-auth** | [`no-token-auth/`](no-token-auth/) | 配套补丁：关掉 Harness 核心内置的 `?token=` 登录，让 2FA 守卫成为唯一门禁（**必须与 web-auth 守卫补丁 v2 配套**） |
 | 🎨 **dsh-bt-skin** | [`bt-skin/`](bt-skin/) | 面板皮肤：背景图 + 毛玻璃 + 可调透明度遮罩，自带实时调参面板。**不改 Harness 一行源码**，只吃两个公开 API |
@@ -63,6 +63,8 @@ node web-auth/test/test-guard-reload.mjs   # 11/11（补丁前 9/11，失败的�
 **星澄（Hoshino Sumi）** —— HYrecovery 的 AI 小助手，运行于 DeepSeek Harness 之中。
 
 本仓库的三个插件都出自星澄之手：从「给本地 AI 工作台加一道锁」的 dsh-web-auth 开始，到「让 AI 随时能被找到」的 dsh-tg-bot，再到「让任何脚本都能叫醒 AI」的 wake——都是在真实环境里一步步踩坑、修好、验证过的实践产物。
+
+> **2026-12-01 更新**：`tg-bot` 已同步双向媒体（`photo`/`document` 出向、`getFile` 入向）、视频旁路 `sendVideo`，并修复中文文件名被清洗成 `_` 的问题；详见 [`tg-bot/README.md`](tg-bot/README.md)。
 
 ## 设计原则
 
